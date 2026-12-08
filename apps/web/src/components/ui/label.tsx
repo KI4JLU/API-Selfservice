@@ -1,18 +1,14 @@
 import * as React from 'react';
-import * as LabelPrimitive from '@radix-ui/react-label';
+import { Label as DSLabel } from '@ki4jlu/design-system';
+import { FormItem, FormLabel, FormControl, FormDescription, FormMessage } from '@ki4jlu/design-system';
 import { cn } from '@/lib/utils';
 
-function Label({ className, ...props }: React.ComponentProps<typeof LabelPrimitive.Root>) {
-  return (
-    <LabelPrimitive.Root
-      data-slot="label"
-      className={cn(
-        'flex items-center gap-2 text-sm leading-none font-medium select-none group-data-[disabled=true]:pointer-events-none group-data-[disabled=true]:opacity-50 peer-disabled:cursor-not-allowed peer-disabled:opacity-50',
-        className,
-      )}
-      {...props}
-    />
-  );
+/**
+ * Re-export DS Label for direct use when needed.
+ * Most use cases should use the Field component below.
+ */
+function Label({ className, ...props }: React.ComponentProps<typeof DSLabel>) {
+  return <DSLabel className={cn(className)} {...props} />;
 }
 
 /** Visual marker for required fields. Hidden from screen readers; the control itself carries `required`. */
@@ -24,10 +20,14 @@ function RequiredMark() {
   );
 }
 
-/** Label + control + optional hint, following the shadcn form field layout (grid gap-2). */
+/**
+ * Convenience wrapper: Label + control + optional hint/error.
+ * Uses DS FormItem internally for accessibility.
+ */
 function Field({
   label,
   hint,
+  error,
   htmlFor,
   required,
   children,
@@ -35,22 +35,24 @@ function Field({
 }: {
   label: React.ReactNode;
   hint?: React.ReactNode;
+  error?: React.ReactNode;
   htmlFor?: string;
   required?: boolean;
   children: React.ReactNode;
   className?: string;
 }) {
   return (
-    // content-start: in a stretched grid row, label and control stay at the top instead of spreading out
-    <div className={cn('grid content-start gap-2', className)}>
-      <Label htmlFor={htmlFor}>
+    <FormItem error={error ? String(error) : undefined} className={className}>
+      <FormLabel>
         {label}
         {required ? <RequiredMark /> : null}
-      </Label>
-      {children}
-      {hint ? <p className="text-muted-foreground text-sm">{hint}</p> : null}
-    </div>
+      </FormLabel>
+      <FormControl>{children}</FormControl>
+      {hint && <FormDescription>{hint}</FormDescription>}
+      {error && <FormMessage />}
+    </FormItem>
   );
 }
 
-export { Label, Field, RequiredMark };
+// Re-export DS form components for advanced usage
+export { Label, Field, RequiredMark, FormItem, FormLabel, FormControl, FormDescription, FormMessage };
