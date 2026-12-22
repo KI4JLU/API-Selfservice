@@ -1,4 +1,4 @@
-import { and, apiKeys, count, costCenters, desc, eq, inArray, ne, providers, user } from '@api-selfservice/db';
+import { and, apiKeys, count, costCenters, desc, eq, inArray, isNull, ne, or, providers, user } from '@api-selfservice/db';
 import { currentPeriod, type KeyBudgetPeriod, type KeyStatus } from '@api-selfservice/shared';
 import type { CurrentUser, Deps } from '../context.js';
 import { ApiError, forbidden, notFound } from '../errors.js';
@@ -352,32 +352,46 @@ async function setBlocked(deps: Deps, rows: KeyRow[], blocked: boolean, reason: 
   }
 }
 
+/** Blocks that end by themselves with a new budget period or a raised budget. */
+const BUDGET_BLOCKS = ['user_budget', 'cost_center_budget'];
+
+/**
+ * Keys a new block applies to. A lasting block (deactivated user, archived cost center) also takes over keys that are
+ * blocked for a budget; otherwise the next budget period would unblock them.
+ */
+function blockable(reason: string) {
+  const usable = inArray(apiKeys.status, ['active', 'expired']);
+  return BUDGET_BLOCKS.includes(reason) ? usable : or(usable, and(eq(apiKeys.status, 'blocked'), inArray(apiKeys.blockedReason, BUDGET_BLOCKS)));
+}
+
+/** Blocked keys that may run again: never those of a deactivated user (F-USR-2) or of an archived cost center. */
+async function unblockable(deps: Deps, where: ReturnType<typeof and>) {
+  const rows = await deps.db
+    .select({ k: apiKeys })
+    .from(apiKeys)
+    .innerJoin(user, eq(user.id, apiKeys.userId))
+    .innerJoin(costCenters, eq(costCenters.id, apiKeys.costCenterId))
+    .where(and(where, eq(apiKeys.status, 'blocked'), isNull(user.deletedAt), eq(costCenters.status, 'approved')));
+  return rows.map((r) => r.k);
+}
+
 export async function blockAllKeysOfUser(deps: Deps, userId: string, reason: string) {
-  const rows = await deps.db.query.apiKeys.findMany({ where: and(eq(apiKeys.userId, userId), inArray(apiKeys.status, ['active', 'expired'])) });
+  const rows = await deps.db.query.apiKeys.findMany({ where: and(eq(apiKeys.userId, userId), blockable(reason)) });
   await setBlocked(deps, rows, true, reason);
 }
 
 /** Unblocks keys of a user whose blockedReason is in `reasons`. */
 export async function unblockKeysOfUser(deps: Deps, userId: string, reasons: string[]) {
-  const rows = await deps.db.query.apiKeys.findMany({ where: and(eq(apiKeys.userId, userId), eq(apiKeys.status, 'blocked')) });
-  await setBlocked(
-    deps,
-    rows.filter((r) => reasons.includes(r.blockedReason ?? '')),
-    false,
-    null,
-  );
+  await setBlocked(deps, await unblockable(deps, and(eq(apiKeys.userId, userId), inArray(apiKeys.blockedReason, reasons))), false, null);
 }
 
 export async function blockKeysOfCostCenter(deps: Deps, costCenterId: string, reason: string) {
-  const rows = await deps.db.query.apiKeys.findMany({ where: and(eq(apiKeys.costCenterId, costCenterId), inArray(apiKeys.status, ['active', 'expired'])) });
+  const rows = await deps.db.query.apiKeys.findMany({ where: and(eq(apiKeys.costCenterId, costCenterId), blockable(reason)) });
   await setBlocked(deps, rows, true, reason);
 }
 
 export async function unblockKeysOfCostCenter(deps: Deps, costCenterId: string) {
-  const rows = await deps.db.query.apiKeys.findMany({
-    where: and(eq(apiKeys.costCenterId, costCenterId), eq(apiKeys.status, 'blocked'), eq(apiKeys.blockedReason, 'cost_center_budget')),
-  });
-  await setBlocked(deps, rows, false, null);
+  await setBlocked(deps, await unblockable(deps, and(eq(apiKeys.costCenterId, costCenterId), eq(apiKeys.blockedReason, 'cost_center_budget'))), false, null);
 }
 
 /**
