@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Security
+
+- Keys that were blocked for an exhausted budget when their user was deactivated or their cost center archived stay blocked; a new budget period no longer unblocks them
+
 ## [0.9.0] - 2026-10-14
 
 ### Added

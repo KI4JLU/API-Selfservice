@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { account, eq, user as userTable } from '@api-selfservice/db';
+import { account, apiKeys, eq, jobState, user as userTable } from '@api-selfservice/db';
 import { runAffiliationCheck, runDeletionReminder, runKeyExpiry } from '../jobs/index.js';
 import { syncIdpClaims } from '../services/users.js';
 import { approvedCostCenterFor, BASE_NOW, createTestApp, DAY, expectError, syncProvidersWithFree, uniqEmail, type Client, type TestApp } from './harness.js';
@@ -226,6 +226,81 @@ describe('jobs', () => {
       expect(await runAffiliationCheck(t.deps, failing)).toEqual({ checked: 0, deactivated: 0, aborted: true });
       expect((await admin.get('/admin/users?pageSize=200')).body.total).toBe(before);
       expect(await status(valid)).toMatchObject({ status: 'active' });
+    });
+  });
+
+  describe('budget blocks and lasting blocks', () => {
+    // these tests move the clock ahead; the next ingest must not start from there
+    beforeEach(async () => {
+      await t.db.delete(jobState).where(eq(jobState.key, 'ingest:last_time'));
+    });
+
+    const nextMonth = () => new Date(Date.UTC(BASE_NOW.getUTCFullYear(), BASE_NOW.getUTCMonth() + 1, 2));
+
+    /** A user whose only key is blocked because the given monthly budget is exhausted. */
+    async function exhausted(budget: 'user' | 'cost_center') {
+      const x = await userWithKey();
+      if (budget === 'user') await admin.put(`/admin/users/${x.u.userId}/budget`, { amount: 10, period: 'monthly' });
+      else expect((await admin.patch(`/cost-centers/${x.cc.id}`, { maxBudget: 10, budgetPeriod: 'monthly' })).status).toBe(200);
+      await t.addLog(x.k.id, { spend: 11, startTime: t.ago(1) });
+      await t.ingest();
+      expect(await t.keyRow(x.k.id)).toMatchObject({ status: 'blocked', blockedReason: `${budget}_budget` });
+      return x;
+    }
+
+    async function expectBlocked(x: Awaited<ReturnType<typeof exhausted>>, reason: string) {
+      expect(await t.keyRow(x.k.id)).toMatchObject({ status: 'blocked', blockedReason: reason });
+      expect(t.mock.keys.get(x.litellmKeyId)!.blocked).toBe(true);
+    }
+
+    it.each(['user', 'cost_center'] as const)('a new period of the %s budget unblocks keys of active users only', async (budget) => {
+      const active = await exhausted(budget);
+      const left = await exhausted(budget);
+      const invalid = await exhausted(budget);
+      await admin.post(`/admin/users/${left.u.userId}/deactivate`);
+      await syncIdpClaims(t.deps, invalid.u.userId, { sub: null, affiliation: ['alumni'], isAdmin: false, affiliationValid: false });
+      await expectBlocked(left, 'user_deactivated');
+      await expectBlocked(invalid, 'affiliation_invalid');
+
+      t.clock.now = nextMonth();
+      await t.ingest();
+      expect((await t.keyRow(active.k.id)).status).toBe('active');
+      expect(t.mock.keys.get(active.litellmKeyId)!.blocked).toBe(false);
+      await expectBlocked(left, 'user_deactivated');
+      await expectBlocked(invalid, 'affiliation_invalid');
+
+      // F-USR-3: keys stay blocked after reactivation
+      await admin.post(`/admin/users/${left.u.userId}/reactivate`);
+      await t.ingest();
+      await expectBlocked(left, 'user_deactivated');
+    });
+
+    it.each(['user', 'cost_center'] as const)('keys of users deactivated before the fix (still blocked for the %s budget) stay blocked', async (budget) => {
+      const x = await exhausted(budget);
+      await admin.post(`/admin/users/${x.u.userId}/deactivate`);
+      await t.db
+        .update(apiKeys)
+        .set({ blockedReason: `${budget}_budget` })
+        .where(eq(apiKeys.id, x.k.id));
+      t.clock.now = nextMonth();
+      await t.ingest();
+      await expectBlocked(x, `${budget}_budget`);
+    });
+
+    it('a new user budget period does not unblock keys of an archived cost center', async () => {
+      const x = await exhausted('user');
+      await admin.post(`/admin/cost-centers/${x.cc.id}/archive`);
+      await expectBlocked(x, 'cost_center_archived');
+      t.clock.now = nextMonth();
+      await t.ingest();
+      await expectBlocked(x, 'cost_center_archived');
+    });
+
+    it('a manual block by an admin keeps its reason when the user is deactivated', async () => {
+      const { u, k } = await userWithKey();
+      await admin.post(`/admin/api-keys/${k.id}/block`, { blocked: true });
+      await admin.post(`/admin/users/${u.userId}/deactivate`);
+      expect(await t.keyRow(k.id)).toMatchObject({ status: 'blocked', blockedReason: 'admin' });
     });
   });
 
